@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex">
+<title>Certificate register tool</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #14222e; background: #fff; }
+  label { display: block; margin-top: 0.8rem; font-weight: 600; font-size: 0.9rem; }
+  input, textarea { width: 100%; box-sizing: border-box; padding: 0.55rem; font: inherit; border: 1px solid #9fb2c4; border-radius: 6px; }
+  button { margin-top: 1rem; padding: 0.6rem 1.4rem; font: inherit; background: #1e5f8e; color: #fff; border: 0; border-radius: 30px; cursor: pointer; }
+  fieldset { border: 1px solid #dce4ec; border-radius: 10px; margin-top: 1.5rem; padding: 0.5rem 1rem 1.2rem; }
+  #issued, #revoked { margin-top: 1rem; font-weight: 600; overflow-wrap: anywhere; }
+  #qr img, #qr canvas { margin-top: 0.8rem; }
+</style>
+</head>
+<body>
+<h1>Certificate register tool</h1>
+<p>Runs entirely in your browser. After issuing or revoking, upload the downloaded <code>certificates.json</code> to GitHub, next to <code>services.html</code>.</p>
+
+<fieldset><legend>1. Load your current register</legend>
+  <label for="file">Latest certificates.json</label>
+  <input type="file" id="file" accept=".json">
+  <div id="loaded">No file loaded.</div>
+</fieldset>
+
+<fieldset><legend>2. Issue a certificate</legend>
+  <form id="issue">
+    <label for="prefix">Prefix</label><input id="prefix" value="CEM" required>
+    <label for="serial">Serial number</label><input id="serial" type="number" min="1" required>
+    <label for="date">Date of issue</label><input id="date" type="date" required>
+    <label for="issuedTo">Issued to</label><input id="issuedTo" required>
+    <label for="authority">Department / Authority</label><input id="authority">
+    <label for="project">Project / Work</label><textarea id="project" rows="2" required></textarea>
+    <label for="subject">Certified for</label><input id="subject" placeholder="e.g. valuation of plant and machinery" required>
+    <label for="value">Certified value (optional)</label><input id="value">
+    <label for="validUntil">Valid until (optional)</label><input id="validUntil" type="date">
+    <label for="pageUrl">Address of your services page</label><input id="pageUrl" type="url" placeholder="https://yourname.github.io/services/services.html" required>
+    <button>Generate number and download register</button>
+  </form>
+  <div id="issued"></div>
+  <div id="qr"></div>
+</fieldset>
+
+<fieldset><legend>Revoke a certificate</legend>
+  <form id="revoke">
+    <label for="revNo">Certificate number</label><input id="revNo" required>
+    <button>Revoke and download register</button>
+  </form>
+  <div id="revoked"></div>
+</fieldset>
+
+<script>
+    // Keep this block identical in services.html and certificate-tool.html
+    const CERT_SALT = 'ceng-cert-register-v1';
+    const normaliseNo = s => s.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    async function deriveCert(number) {
+      const enc = new TextEncoder();
+      const base = await crypto.subtle.importKey('raw', enc.encode(normaliseNo(number)), 'PBKDF2', false, ['deriveBits']);
+      const bits = new Uint8Array(await crypto.subtle.deriveBits(
+        { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(CERT_SALT), iterations: 200000 }, base, 384));
+      const id = Array.from(bits.slice(0, 16), b => b.toString(16).padStart(2, '0')).join('');
+      const key = await crypto.subtle.importKey('raw', bits.slice(16), 'AES-GCM', false, ['encrypt', 'decrypt']);
+      return { id, key };
+    }
+    const fromB64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+    async function openRecord(entry, key) {
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(entry.iv) }, key, fromB64(entry.data));
+      return JSON.parse(new TextDecoder().decode(plain));
+    }
+    const FIELDS = [['number','Certificate No.'],['date','Date of issue'],['issuedTo','Issued to'],['authority','Department / Authority'],
+      ['project','Project / Work'],['subject','Certified for'],['value','Certified value'],['validUntil','Valid until']];
+
+  const $ = id => document.getElementById(id);
+  let register = null;
+  const toB64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)));
+  async function sealRecord(record, key) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(record)));
+    return { iv: toB64(iv), data: toB64(data) };
+  }
+  function randomCode() {
+    const chars = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+    let s = '';
+    while (s.length < 10) {
+      const b = crypto.getRandomValues(new Uint8Array(1))[0];
+      if (b < 248) s += chars[b % 31];
+    }
+    return s.slice(0, 5) + '-' + s.slice(5);
+  }
+  function financialYear(iso) {
+    const [y, m] = iso.split('-').map(Number);
+    const start = m >= 4 ? y : y - 1;
+    return start + '-' + String(start + 1).slice(2);
+  }
+  function download(name, text, type) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type }));
+    a.download = name;
+    a.click();
+  }
+  const save = () => download('certificates.json', JSON.stringify(register, null, 1), 'application/json');
+
+  $('date').value = new Date().toLocaleDateString('en-CA');
+  try { $('pageUrl').value = localStorage.getItem('certPageUrl') || ''; $('prefix').value = localStorage.getItem('certPrefix') || 'CEM'; } catch (e) {}
+
+  $('file').addEventListener('change', async e => {
+    try {
+      const data = JSON.parse(await e.target.files[0].text());
+      if (!data.records) throw new Error();
+      register = data;
+      const n = Object.keys(register.records).length;
+      $('loaded').textContent = 'Loaded: ' + n + ' certificate(s) on the register.';
+      $('serial').value = n + 1;
+    } catch (err) {
+      register = null;
+      $('loaded').textContent = 'That file is not a certificate register.';
+    }
+  });
+
+  $('issue').addEventListener('submit', async e => {
+    e.preventDefault();
+    if (!register) return alert('Load certificates.json first (step 1).');
+    const number = $('prefix').value.trim().toUpperCase() + '/' + financialYear($('date').value) + '/' +
+      String($('serial').value).padStart(4, '0') + '-' + randomCode();
+    const record = { number, status: 'valid' };
+    FIELDS.slice(1).forEach(([k]) => record[k] = $(k).value.trim());
+    const { id, key } = await deriveCert(number);
+    register.records[id] = await sealRecord(record, key);
+    save();
+    const link = $('pageUrl').value.trim().split('#')[0] + '#cert=' + encodeURIComponent(number);
+    $('issued').textContent = 'Certificate number: ' + number + ' — copy it onto the certificate and into your private register now. It cannot be recovered from the file.';
+    $('qr').textContent = '';
+    if (window.QRCode) new QRCode($('qr'), { text: link, width: 180, height: 180 });
+    else $('qr').textContent = 'QR code unavailable (no internet). Link: ' + link;
+    $('serial').value = Number($('serial').value) + 1;
+    try { localStorage.setItem('certPageUrl', $('pageUrl').value.trim()); localStorage.setItem('certPrefix', $('prefix').value.trim()); } catch (err) {}
+  });
+
+  $('revoke').addEventListener('submit', async e => {
+    e.preventDefault();
+    if (!register) return alert('Load certificates.json first (step 1).');
+    const { id, key } = await deriveCert($('revNo').value);
+    if (!register.records[id]) return $('revoked').textContent = 'No certificate with that number in the loaded file.';
+    const record = await openRecord(register.records[id], key);
+    record.status = 'revoked';
+    register.records[id] = await sealRecord(record, key);
+    save();
+    $('revoked').textContent = 'Revoked: ' + record.number + '. Upload the new certificates.json.';
+  });
+</script>
+</body>
+</html>
